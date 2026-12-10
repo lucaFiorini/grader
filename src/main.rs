@@ -291,6 +291,8 @@ enum Mode {
     EditComment(CommentEdit),
     /// reason popup for marking the student non-gradeable
     Ungradeable(TextBuf),
+    /// student search: text typed, and the highlighted match (index into search_matches)
+    Search(TextBuf, Option<usize>),
     Bulk { buf: TextBuf, error: Option<String> },
 }
 
@@ -502,6 +504,12 @@ impl App {
 
     /// Ends the current student's session and moves to the next one.
     fn finish(&mut self, confirmed: bool) {
+        // Already marked non-gradeable and nothing entered this session: just move on,
+        // rather than re-saving them as a normal graded student and clearing the flag.
+        if self.loaded_ungradeable && !self.touched() {
+            self.advance("→ next student (left as non-gradeable)");
+            return;
+        }
         let ungraded = self.rows.iter().filter(|r| !r.malus && r.value.is_none()).count();
         if ungraded > 0 && !confirmed {
             self.status = format!(
@@ -535,11 +543,12 @@ impl App {
         }
     }
 
-    /// Skip: send this student to the end of the queue and serve the next one.
-    /// Anything already entered is kept as in-progress work.
-    fn skip(&mut self) {
-        if self.queue.len() - self.idx <= 1 {
-            self.status = "No other student left to skip to.".into();
+    /// Jumps to another student in the queue (arrow keys / search), saving
+    /// whatever has been entered for the current one first. Does not mark them
+    /// completed and does not reorder the queue, so they'll be revisited normally.
+    fn goto(&mut self, new_idx: usize, msg: String) {
+        if new_idx == self.idx {
+            self.status = msg;
             return;
         }
         if self.touched() {
@@ -548,10 +557,54 @@ impl App {
                 return;
             }
         }
-        let dir = self.queue.remove(self.idx);
-        self.queue.push(dir);
+        self.idx = new_idx;
         self.load_student();
-        self.status = "↷ skipped — moved to the end of the queue".into();
+        self.status = msg;
+    }
+
+    fn prev_student(&mut self) {
+        if self.idx == 0 {
+            self.status = "Already at the first student.".into();
+        } else {
+            let i = self.idx - 1;
+            self.goto(i, "← previous student".into());
+        }
+    }
+
+    fn next_student(&mut self) {
+        if self.idx + 1 >= self.queue.len() {
+            self.status = "Already at the last student.".into();
+        } else {
+            let i = self.idx + 1;
+            self.goto(i, "→ next student".into());
+        }
+    }
+
+    /// Students whose name matches every word typed, case-insensitively; current
+    /// student first if it matches, then names starting with the query, then the rest.
+    fn search_matches(&self, query: &str) -> Vec<usize> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let words: Vec<&str> = q.split_whitespace().collect();
+        let names: Vec<String> = self
+            .queue
+            .iter()
+            .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+            .collect();
+        let mut hits: Vec<usize> = (0..names.len())
+            .filter(|&i| {
+                let n = names[i].to_lowercase();
+                words.iter().all(|w| n.contains(w))
+            })
+            .collect();
+        hits.sort_by_key(|&i| {
+            let starts = !names[i].to_lowercase().starts_with(&q);
+            (starts, names[i].to_lowercase())
+        });
+        hits.truncate(20);
+        hits
     }
 
     /// Records the student as non-gradeable (no marks stored) and moves on.
@@ -668,6 +721,7 @@ impl App {
             Mode::EditValue(buf) => self.key_value(buf, key),
             Mode::EditComment(ce) => self.key_comment(ce, key),
             Mode::Ungradeable(buf) => self.key_ungradeable(buf, key),
+            Mode::Search(buf, sel) => self.key_search(buf, sel, key),
             Mode::Bulk { buf, error } => self.key_bulk(buf, error, key),
         }
     }
@@ -724,7 +778,9 @@ impl App {
                 Err(e) => self.status = format!("✗ save failed: {e}"),
             },
             KeyCode::Char('o') => open_folder(&self.queue[self.idx]),
-            KeyCode::Char('p') => self.skip(),
+            KeyCode::Left => self.prev_student(),
+            KeyCode::Right => self.next_student(),
+            KeyCode::Char('/') => self.mode = Mode::Search(TextBuf::single(""), None),
             KeyCode::Char('u') => {
                 let t = self.loaded_note.clone().unwrap_or_default();
                 self.mode = Mode::Ungradeable(TextBuf::single(&t));
@@ -829,6 +885,44 @@ impl App {
                 ce.buf.handle_key(key);
                 ce.sel = None;
                 self.mode = Mode::EditComment(ce);
+            }
+        }
+    }
+
+    fn key_search(&mut self, mut buf: TextBuf, sel: Option<usize>, key: KeyEvent) {
+        let hits = self.search_matches(&buf.lines[0]);
+        let n = hits.len();
+        match key.code {
+            KeyCode::Esc => self.status.clear(),
+            KeyCode::Down => {
+                let sel = Some(match sel {
+                    None => 0,
+                    Some(i) => (i + 1).min(n.saturating_sub(1)),
+                });
+                self.mode = Mode::Search(buf, sel);
+            }
+            KeyCode::Up => {
+                let sel = match sel {
+                    Some(i) if i > 0 => Some(i - 1),
+                    _ => None,
+                };
+                self.mode = Mode::Search(buf, sel);
+            }
+            KeyCode::Enter => {
+                let i = sel.unwrap_or(0);
+                if let Some(&idx) = hits.get(i) {
+                    let name = self.queue[idx]
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.goto(idx, format!("→ jumped to {name}"));
+                } else {
+                    self.status = "No match.".into();
+                }
+            }
+            _ => {
+                buf.handle_key(key);
+                self.mode = Mode::Search(buf, None);
             }
         }
     }
@@ -1013,11 +1107,12 @@ fn ui(f: &mut Frame, app: &mut App) {
     let help: Vec<&str> = match &app.mode {
         Mode::Normal => vec![
             "↑↓ select · Enter/digits score · c comment · b bulk edit · f full · z zero · x clear",
-            "p skip · u non-gradeable · o open folder · s save · n finish+next · q save+quit · Ctrl+C abort",
+            "←→ prev/next student · / search · u non-gradeable · o open folder · s save · n finish+next · q quit",
         ],
         Mode::EditValue(_) => vec!["Enter confirm · Space confirm + comment · Esc cancel · Ctrl+U clear"],
         Mode::EditComment(..) => vec!["Enter confirm · Tab fill suggestion · ↑↓ choose · Esc cancel · Ctrl+U clear"],
         Mode::Ungradeable(_) => vec!["Enter confirm (marks entered so far are discarded) · Esc cancel · Ctrl+U clear"],
+        Mode::Search(..) => vec!["Enter jump to highlighted/first match · ↑↓ choose · Esc cancel"],
         Mode::Bulk { .. } => vec!["Enter/Tab next line · Ctrl+S / F2 / Enter on last line = apply · Esc cancel"],
     };
     let mut footer_lines = vec![Line::styled(app.status.clone(), Style::new().fg(Color::Yellow))];
@@ -1048,6 +1143,20 @@ fn ui(f: &mut Frame, app: &mut App) {
             " Mark as NON-GRADEABLE — reason (optional) ".to_string(),
             buf,
         ),
+        Mode::Search(buf, sel) => {
+            render_line_popup(f, area, " Search student — type a name ".to_string(), buf);
+            let hits = app.search_matches(&buf.lines[0]);
+            let names: Vec<String> = hits
+                .iter()
+                .map(|&i| {
+                    app.queue[i]
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+                .collect();
+            render_name_matches(f, area, &names, *sel);
+        }
         Mode::Bulk { buf, error } => render_bulk(f, area, &app.rows, buf, error),
     }
 }
@@ -1107,6 +1216,38 @@ fn render_suggestions(
         None => " Previous comments · Tab fill · ↑↓ pick ".to_string(),
     };
     f.render_widget(List::new(items).block(Block::bordered().title(title)), rect);
+}
+
+fn render_name_matches(f: &mut Frame, area: Rect, names: &[String], sel: Option<usize>) {
+    if names.is_empty() {
+        return;
+    }
+    let input = centered(area, 72, 3);
+    let top = input.y + input.height;
+    let avail = (area.y + area.height).saturating_sub(top);
+    if avail < 3 {
+        return;
+    }
+    let rect = Rect {
+        x: input.x,
+        y: top,
+        width: input.width,
+        height: ((names.len() + 2) as u16).min(avail),
+    };
+    f.render_widget(Clear, rect);
+    let items: Vec<ListItem> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let item = ListItem::new(n.clone());
+            if sel == Some(i) || (sel.is_none() && i == 0) {
+                item.style(Style::new().add_modifier(Modifier::REVERSED))
+            } else {
+                item
+            }
+        })
+        .collect();
+    f.render_widget(List::new(items).block(Block::bordered().title(" Matches — Enter to jump ")), rect);
 }
 
 fn render_bulk(f: &mut Frame, area: Rect, rows: &[GradeRow], buf: &TextBuf, error: &Option<String>) {
