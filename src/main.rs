@@ -68,17 +68,28 @@ struct GradeFile {
     students: BTreeMap<String, StudentGrade>,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 struct StudentGrade {
     #[serde(default)]
     completed: bool,
+    /// Student marked as impossible to grade (no marks are stored for them).
+    #[serde(default, skip_serializing_if = "is_false")]
+    ungradeable: bool,
+    /// Optional reason for `ungradeable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
     #[serde(default)]
     updated_at_unix: u64,
+    #[serde(default)]
     sections: Vec<Entry>,
     #[serde(default)]
     maluses: Vec<Entry>,
-    #[serde(default)]
-    totals: TotalsOut,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    totals: Option<TotalsOut>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -104,6 +115,10 @@ struct Totals {
     capped: f64,
     malus: f64,
     final_: f64,
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 fn r6(x: f64) -> f64 {
@@ -274,6 +289,8 @@ enum Mode {
     Normal,
     EditValue(TextBuf),
     EditComment(CommentEdit),
+    /// reason popup for marking the student non-gradeable
+    Ungradeable(TextBuf),
     Bulk { buf: TextBuf, error: Option<String> },
 }
 
@@ -287,6 +304,8 @@ struct App {
     status: String,
     confirm_finish: bool,
     loaded_completed: bool,
+    loaded_ungradeable: bool,
+    loaded_note: Option<String>,
     files: Vec<String>,
     table_state: TableState,
     finished: usize,
@@ -397,6 +416,8 @@ impl App {
             status: String::new(),
             confirm_finish: false,
             loaded_completed: false,
+            loaded_ungradeable: false,
+            loaded_note: None,
             files: Vec::new(),
             table_state: TableState::default(),
             finished: 0,
@@ -420,6 +441,8 @@ impl App {
         let mut rows = blank_rows(&self.rubric);
         let existing = self.file.students.get(&self.student_name()).cloned();
         self.loaded_completed = existing.as_ref().map(|g| g.completed).unwrap_or(false);
+        self.loaded_ungradeable = existing.as_ref().map(|g| g.ungradeable).unwrap_or(false);
+        self.loaded_note = existing.as_ref().and_then(|g| g.note.clone());
         if let Some(g) = &existing {
             for row in rows.iter_mut() {
                 let list = if row.malus { &g.maluses } else { &g.sections };
@@ -454,18 +477,17 @@ impl App {
         };
         StudentGrade {
             completed,
-            updated_at_unix: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+            ungradeable: false,
+            note: None,
+            updated_at_unix: now_unix(),
             sections: self.rows.iter().filter(|r| !r.malus).map(entry).collect(),
             maluses: self.rows.iter().filter(|r| r.malus).map(entry).collect(),
-            totals: TotalsOut {
+            totals: Some(TotalsOut {
                 sections_total: t.raw,
                 capped_total: t.capped,
                 malus_total: if t.malus == 0.0 { 0.0 } else { -t.malus },
                 final_grade: t.final_,
-            },
+            }),
         }
     }
 
@@ -492,6 +514,16 @@ impl App {
             self.status = format!("✗ save failed: {e}");
             return;
         }
+        self.advance("✓ saved — next student");
+    }
+
+    /// Completed students stay "completed" when re-saved; a formerly non-gradeable one does not.
+    fn keep_completed(&self) -> bool {
+        self.loaded_completed && !self.loaded_ungradeable
+    }
+
+    /// Moves on to the next student in the queue (or ends the session after the last one).
+    fn advance(&mut self, msg: &str) {
         self.finished += 1;
         self.idx += 1;
         if self.idx >= self.queue.len() {
@@ -499,13 +531,56 @@ impl App {
             self.quit = true;
         } else {
             self.load_student();
-            self.status = "✓ saved — next student".into();
+            self.status = msg.to_string();
         }
+    }
+
+    /// Skip: send this student to the end of the queue and serve the next one.
+    /// Anything already entered is kept as in-progress work.
+    fn skip(&mut self) {
+        if self.queue.len() - self.idx <= 1 {
+            self.status = "No other student left to skip to.".into();
+            return;
+        }
+        if self.touched() {
+            if let Err(e) = self.save(self.keep_completed()) {
+                self.status = format!("✗ save failed: {e}");
+                return;
+            }
+        }
+        let dir = self.queue.remove(self.idx);
+        self.queue.push(dir);
+        self.load_student();
+        self.status = "↷ skipped — moved to the end of the queue".into();
+    }
+
+    /// Records the student as non-gradeable (no marks stored) and moves on.
+    fn mark_ungradeable(&mut self, reason: String) {
+        let reason = reason.trim().to_string();
+        let name = self.student_name();
+        self.file.max_grade = self.rubric.max_grade;
+        self.file.students.insert(
+            name,
+            StudentGrade {
+                completed: true,
+                ungradeable: true,
+                note: if reason.is_empty() { None } else { Some(reason) },
+                updated_at_unix: now_unix(),
+                sections: Vec::new(),
+                maluses: Vec::new(),
+                totals: None,
+            },
+        );
+        if let Err(e) = write_grade_file(&self.root, &self.file) {
+            self.status = format!("✗ save failed: {e}");
+            return;
+        }
+        self.advance("✓ marked non-gradeable — next student");
     }
 
     fn save_and_quit(&mut self) {
         if self.touched() {
-            if let Err(e) = self.save(self.loaded_completed) {
+            if let Err(e) = self.save(self.keep_completed()) {
                 self.status = format!("✗ save failed: {e}  (Ctrl+C quits without saving)");
                 return;
             }
@@ -592,6 +667,7 @@ impl App {
             Mode::Normal => self.key_normal(key),
             Mode::EditValue(buf) => self.key_value(buf, key),
             Mode::EditComment(ce) => self.key_comment(ce, key),
+            Mode::Ungradeable(buf) => self.key_ungradeable(buf, key),
             Mode::Bulk { buf, error } => self.key_bulk(buf, error, key),
         }
     }
@@ -643,11 +719,16 @@ impl App {
                 self.select_next();
             }
             KeyCode::Char('x') | KeyCode::Delete => self.rows[self.selected].value = None,
-            KeyCode::Char('s') => match self.save(self.loaded_completed) {
+            KeyCode::Char('s') => match self.save(self.keep_completed()) {
                 Ok(()) => self.status = "✓ saved".into(),
                 Err(e) => self.status = format!("✗ save failed: {e}"),
             },
             KeyCode::Char('o') => open_folder(&self.queue[self.idx]),
+            KeyCode::Char('p') => self.skip(),
+            KeyCode::Char('u') => {
+                let t = self.loaded_note.clone().unwrap_or_default();
+                self.mode = Mode::Ungradeable(TextBuf::single(&t));
+            }
             KeyCode::Char('n') => self.finish(confirmed),
             KeyCode::Char(c) if c.is_ascii_digit() || c == '.' || c == ',' => {
                 self.mode = Mode::EditValue(TextBuf::single(&c.to_string()));
@@ -752,6 +833,20 @@ impl App {
         }
     }
 
+    fn key_ungradeable(&mut self, mut buf: TextBuf, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.status = "cancelled".into(),
+            KeyCode::Enter => {
+                let reason = buf.lines[0].clone();
+                self.mark_ungradeable(reason);
+            }
+            _ => {
+                buf.handle_key(key);
+                self.mode = Mode::Ungradeable(buf);
+            }
+        }
+    }
+
     fn key_bulk(&mut self, mut buf: TextBuf, _error: Option<String>, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == KeyCode::Esc {
@@ -825,21 +920,28 @@ fn ui(f: &mut Frame, app: &mut App) {
         Constraint::Length(3),
         Constraint::Min(6),
         Constraint::Length(5),
-        Constraint::Length(2),
+        Constraint::Length(3),
     ])
     .areas(area);
 
     // ---- header ----
+    let tag = if app.loaded_ungradeable {
+        match &app.loaded_note {
+            Some(n) => format!("   (marked non-gradeable: {n} — saving a grade clears this)"),
+            None => "   (marked non-gradeable — saving a grade clears this)".to_string(),
+        }
+    } else if app.loaded_completed {
+        "   (already graded — re-grading)".to_string()
+    } else {
+        String::new()
+    };
     let hdr = Line::from(vec![
         Span::styled(
             app.student_name(),
             Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!("   student {}/{}", app.idx + 1, app.queue.len())),
-        Span::styled(
-            if app.loaded_completed { "   (already graded — re-grading)" } else { "" },
-            Style::new().fg(Color::Yellow),
-        ),
+        Span::styled(tag, Style::new().fg(Color::Yellow)),
     ]);
     f.render_widget(Paragraph::new(hdr).block(Block::bordered().title(" Grading ")), header);
 
@@ -908,19 +1010,19 @@ fn ui(f: &mut Frame, app: &mut App) {
     f.render_widget(Paragraph::new(lines).block(Block::bordered().title(" Totals ")), totals_area);
 
     // ---- footer ----
-    let help = match &app.mode {
-        Mode::Normal => "↑↓ select · Enter/digits score · c comment · b bulk edit · f full · z zero · x clear · s save · n finish+next · q save+quit · Ctrl+C abort",
-        Mode::EditValue(_) => "Enter confirm · Space confirm + comment · Esc cancel · Ctrl+U clear",
-        Mode::EditComment(..) => "Enter confirm · Tab fill suggestion · ↑↓ choose · Esc cancel · Ctrl+U clear",
-        Mode::Bulk { .. } => "Enter/Tab next line · Ctrl+S / F2 / Enter on last line = apply · Esc cancel",
+    let help: Vec<&str> = match &app.mode {
+        Mode::Normal => vec![
+            "↑↓ select · Enter/digits score · c comment · b bulk edit · f full · z zero · x clear",
+            "p skip · u non-gradeable · o open folder · s save · n finish+next · q save+quit · Ctrl+C abort",
+        ],
+        Mode::EditValue(_) => vec!["Enter confirm · Space confirm + comment · Esc cancel · Ctrl+U clear"],
+        Mode::EditComment(..) => vec!["Enter confirm · Tab fill suggestion · ↑↓ choose · Esc cancel · Ctrl+U clear"],
+        Mode::Ungradeable(_) => vec!["Enter confirm (marks entered so far are discarded) · Esc cancel · Ctrl+U clear"],
+        Mode::Bulk { .. } => vec!["Enter/Tab next line · Ctrl+S / F2 / Enter on last line = apply · Esc cancel"],
     };
-    f.render_widget(
-        Paragraph::new(vec![
-            Line::styled(app.status.clone(), Style::new().fg(Color::Yellow)),
-            Line::styled(help, Style::new().fg(Color::DarkGray)),
-        ]),
-        footer,
-    );
+    let mut footer_lines = vec![Line::styled(app.status.clone(), Style::new().fg(Color::Yellow))];
+    footer_lines.extend(help.into_iter().map(|h| Line::styled(h, Style::new().fg(Color::DarkGray))));
+    f.render_widget(Paragraph::new(footer_lines), footer);
 
     // ---- overlays ----
     match &app.mode {
@@ -940,6 +1042,12 @@ fn ui(f: &mut Frame, app: &mut App) {
             let sugg = app.suggestions(&ce.buf.lines[0]);
             render_suggestions(f, area, &sugg, ce.sel, app.rows[app.selected].value);
         }
+        Mode::Ungradeable(buf) => render_line_popup(
+            f,
+            area,
+            " Mark as NON-GRADEABLE — reason (optional) ".to_string(),
+            buf,
+        ),
         Mode::Bulk { buf, error } => render_bulk(f, area, &app.rows, buf, error),
     }
 }
@@ -1105,7 +1213,7 @@ fn main() -> Result<()> {
         "{} student folder(s), {} to grade{}",
         total,
         students.len(),
-        if all { "" } else { " (use --all to include already graded ones)" }
+        if all { "" } else { " (use --all to include graded / non-gradeable ones)" }
     );
     if students.is_empty() {
         println!("Nothing to grade.");
