@@ -9,7 +9,13 @@
 //!   student's session ends. Nothing is written inside the student folders.
 //! * Students marked "completed" in grades.json are skipped unless --all is given.
 //!
-//! Final grade = min(sum of section scores, max_grade) - maluses, never below 0.
+//! Rubric: a single list of [[sections]]. Each item takes a value from
+//! -max_malus to points:
+//!   * points = 0, max_malus = N  -> pure malus (scored from -N to 0, typed as e.g. "-3")
+//!   * points = N                 -> normal section
+//!   * points = N, max_malus = M  -> mixed item, scored from -M to N with signed input
+//!
+//! Final grade = min(sum of positive scores, max_grade) - sum of deductions, never below 0.
 //! (See `totals()` if you want a different order of operations.)
 
 use anyhow::{bail, Context, Result};
@@ -34,27 +40,61 @@ use std::{
 // ===================================================================== data ==
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Rubric {
     max_grade: f64,
     sections: Vec<Item>,
-    #[serde(default)]
-    maluses: Vec<Item>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Item {
     name: String,
+    /// Highest positive score (0 for a pure malus).
     points: f64,
+    /// Largest deduction allowed for this item (default: none).
+    max_malus: Option<f64>,
 }
 
-/// One line of the grading sheet (a section or a malus).
+/// One line of the grading sheet.
 struct GradeRow {
     name: String,
+    /// Highest positive score (0 for a pure malus).
     max: f64,
-    malus: bool,
-    /// Sections: score in 0..=max. Maluses: amount deducted in 0..=max (stored positive here).
+    /// Largest deduction allowed (0 = none).
+    max_malus: f64,
+    /// Signed: -max_malus..=max.
     value: Option<f64>,
     comment: String,
+}
+
+impl GradeRow {
+    /// points = 0 and max_malus > 0: can only hold 0 or a negative value.
+    fn malus_only(&self) -> bool {
+        self.max == 0.0 && self.max_malus > 0.0
+    }
+
+    /// Allowed input range, for popups and the bulk editor.
+    fn range(&self) -> String {
+        if self.malus_only() {
+            format!("-{}..0", num(self.max_malus))
+        } else if self.max_malus > 0.0 {
+            format!("-{}..{}", num(self.max_malus), num(self.max))
+        } else {
+            format!("0..{}", num(self.max))
+        }
+    }
+
+    /// Text for the "Max" column.
+    fn max_label(&self) -> String {
+        if self.malus_only() {
+            format!("-{}", num(self.max_malus))
+        } else if self.max_malus > 0.0 {
+            format!("-{}/{}", num(self.max_malus), num(self.max))
+        } else {
+            num(self.max)
+        }
+    }
 }
 
 // ---- grades.json (single file in the root of the submissions directory) ----
@@ -86,7 +126,8 @@ struct StudentGrade {
     updated_at_unix: u64,
     #[serde(default)]
     sections: Vec<Entry>,
-    #[serde(default)]
+    /// Legacy: older files stored maluses separately. Read, never written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     maluses: Vec<Entry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     totals: Option<TotalsOut>,
@@ -96,7 +137,9 @@ struct StudentGrade {
 struct Entry {
     name: String,
     max_points: f64,
-    /// Sections: 0..=max_points (null = not graded). Maluses: 0 or negative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_malus: Option<f64>,
+    /// Signed: -max_malus..=max_points (null = not graded).
     value: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     comment: Option<String>,
@@ -125,11 +168,11 @@ fn r6(x: f64) -> f64 {
     (x * 1e6).round() / 1e6
 }
 
-/// Grade computation: sections are summed and capped at `max_grade`,
-/// then maluses are subtracted. The result never goes below zero.
+/// Positive scores are summed and capped at `max_grade`, then deductions are
+/// subtracted. The result never goes below zero.
 fn totals(rows: &[GradeRow], max_grade: f64) -> Totals {
-    let raw: f64 = rows.iter().filter(|r| !r.malus).map(|r| r.value.unwrap_or(0.0)).sum();
-    let malus: f64 = rows.iter().filter(|r| r.malus).map(|r| r.value.unwrap_or(0.0)).sum();
+    let raw: f64 = rows.iter().filter_map(|r| r.value).filter(|v| *v > 0.0).sum();
+    let malus: f64 = rows.iter().filter_map(|r| r.value).filter(|v| *v < 0.0).map(|v| -v).sum();
     let capped = raw.min(max_grade);
     let final_ = (capped - malus).max(0.0);
     Totals { raw: r6(raw), capped: r6(capped), malus: r6(malus), final_: r6(final_) }
@@ -139,22 +182,22 @@ fn totals(rows: &[GradeRow], max_grade: f64) -> Totals {
 fn num(x: f64) -> String {
     let s = format!("{:.3}", x);
     let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
-    if s.is_empty() || s == "-" { "0".into() } else { s }
+    if s.is_empty() || s == "-" || s == "-0" { "0".into() } else { s }
 }
 
 /// Parses a score typed by the user. Accepts "," as decimal separator.
-/// Maluses are entered as a positive amount (a leading minus is ignored).
-fn parse_score(text: &str, max: f64, malus: bool) -> Result<f64, String> {
+/// The value is signed for every row: deductions are negative (e.g. "-3").
+fn parse_score(text: &str, row: &GradeRow) -> Result<f64, String> {
     let t = text.trim().replace(',', ".");
     let v: f64 = t.parse().map_err(|_| format!("'{}' is not a number", text.trim()))?;
     if !v.is_finite() {
         return Err("not a finite number".into());
     }
-    let v = if malus { v.abs() } else { v };
-    if v < 0.0 || v > max + 1e-9 {
-        return Err(format!("{} is outside 0..{}", num(v), num(max)));
+    if v < -row.max_malus - 1e-9 || v > row.max + 1e-9 {
+        return Err(format!("{} is outside {}", num(v), row.range()));
     }
-    Ok(v.min(max))
+    let v = v.clamp(-row.max_malus, row.max);
+    Ok(if v == 0.0 { 0.0 } else { v }) // avoid -0
 }
 
 fn validate(r: &Rubric) -> Result<()> {
@@ -164,10 +207,21 @@ fn validate(r: &Rubric) -> Result<()> {
     if !(r.max_grade > 0.0) || !r.max_grade.is_finite() {
         bail!("max_grade must be a positive number");
     }
-    for it in r.sections.iter().chain(&r.maluses) {
+    for it in &r.sections {
         if !(it.points >= 0.0) || !it.points.is_finite() {
             bail!("'{}' has invalid points", it.name);
         }
+        if let Some(m) = it.max_malus {
+            if !(m >= 0.0) || !m.is_finite() {
+                bail!("'{}' has invalid max_malus", it.name);
+            }
+        }
+        if it.points == 0.0 && it.max_malus.unwrap_or(0.0) == 0.0 {
+            bail!("'{}' has points = 0 and no max_malus, so nothing can be entered", it.name);
+        }
+    }
+    if !r.sections.iter().any(|s| s.points > 0.0) {
+        bail!("at least one section must have points > 0");
     }
     Ok(())
 }
@@ -319,17 +373,15 @@ struct App {
 }
 
 fn blank_rows(r: &Rubric) -> Vec<GradeRow> {
-    let mk = |it: &Item, malus: bool| GradeRow {
-        name: it.name.clone(),
-        max: it.points,
-        malus,
-        value: None,
-        comment: String::new(),
-    };
     r.sections
         .iter()
-        .map(|s| mk(s, false))
-        .chain(r.maluses.iter().map(|m| mk(m, true)))
+        .map(|it| GradeRow {
+            name: it.name.clone(),
+            max: it.points,
+            max_malus: it.max_malus.unwrap_or(0.0),
+            value: None,
+            comment: String::new(),
+        })
         .collect()
 }
 
@@ -383,7 +435,7 @@ fn list_files(dir: &Path) -> Vec<String> {
     v
 }
 
-fn open_folder(path: &Path) {
+fn open_folder_or_file(path: &Path) {
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else if cfg!(target_os = "windows") {
@@ -391,8 +443,18 @@ fn open_folder(path: &Path) {
     } else {
         "xdg-open"
     };
+    let arg = if let Ok(mut dir) = fs::read_dir(path) {
+        let first_file = dir.next();
+        if let Some(Ok(file)) = first_file && dir.count() == 0 {
+            file.path()
+        } else {
+            path.to_path_buf()
+        }
+    } else {
+        path.to_path_buf()
+    };
     let _ = Command::new(opener)
-        .arg(path)
+        .arg(arg)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -447,12 +509,9 @@ impl App {
         self.loaded_note = existing.as_ref().and_then(|g| g.note.clone());
         if let Some(g) = &existing {
             for row in rows.iter_mut() {
-                let list = if row.malus { &g.maluses } else { &g.sections };
-                if let Some(e) = list.iter().find(|e| e.name == row.name) {
-                    row.value = e.value.map(|v| {
-                        let v = if row.malus { v.abs() } else { v };
-                        v.clamp(0.0, row.max)
-                    });
+                // `maluses` is only populated by files written by older versions
+                if let Some(e) = g.sections.iter().chain(&g.maluses).find(|e| e.name == row.name) {
+                    row.value = e.value.map(|v| v.clamp(-row.max_malus, row.max));
                     row.comment = e.comment.clone().unwrap_or_default();
                 }
             }
@@ -473,8 +532,8 @@ impl App {
         let entry = |r: &GradeRow| Entry {
             name: r.name.clone(),
             max_points: r.max,
-            // maluses are stored as negative numbers
-            value: r.value.map(|v| if r.malus && v != 0.0 { -v } else { v }),
+            max_malus: if r.max_malus > 0.0 { Some(r.max_malus) } else { None },
+            value: r.value,
             comment: if r.comment.is_empty() { None } else { Some(r.comment.clone()) },
         };
         StudentGrade {
@@ -482,8 +541,8 @@ impl App {
             ungradeable: false,
             note: None,
             updated_at_unix: now_unix(),
-            sections: self.rows.iter().filter(|r| !r.malus).map(entry).collect(),
-            maluses: self.rows.iter().filter(|r| r.malus).map(entry).collect(),
+            sections: self.rows.iter().map(entry).collect(),
+            maluses: Vec::new(),
             totals: Some(TotalsOut {
                 sections_total: t.raw,
                 capped_total: t.capped,
@@ -510,7 +569,8 @@ impl App {
             self.advance("→ next student (left as non-gradeable)");
             return;
         }
-        let ungraded = self.rows.iter().filter(|r| !r.malus && r.value.is_none()).count();
+        // Pure-malus rows don't have to be graded (no entry = no deduction).
+        let ungraded = self.rows.iter().filter(|r| !r.malus_only() && r.value.is_none()).count();
         if ungraded > 0 && !confirmed {
             self.status = format!(
                 "{ungraded} section(s) not graded yet (counted as 0). Press n again to finish anyway."
@@ -651,7 +711,7 @@ impl App {
     /// Comments that were given with the same mark come first.
     fn suggestions(&self, typed: &str) -> Vec<Suggestion> {
         let row = &self.rows[self.selected];
-        let mark = row.value.map(|v| r6(v.abs()));
+        let mark = row.value.map(r6);
         let typed = typed.trim();
         let q = typed.to_lowercase();
         let words: Vec<&str> = q.split_whitespace().collect();
@@ -665,7 +725,7 @@ impl App {
             .filter(|e| e.name == row.name)
             .filter_map(|e| {
                 let c = e.comment.as_deref()?.trim();
-                if c.is_empty() { None } else { Some((c, e.value.map(|v| r6(v.abs())))) }
+                if c.is_empty() { None } else { Some((c, e.value.map(r6))) }
             });
 
         let mut agg: Vec<Suggestion> = Vec::new();
@@ -764,8 +824,9 @@ impl App {
                 self.mode = Mode::Bulk { buf: TextBuf::multi(lines), error: None };
             }
             KeyCode::Char('f') => {
+                // "full": the max score, or the max deduction for a pure malus
                 let r = &mut self.rows[self.selected];
-                r.value = Some(r.max);
+                r.value = Some(if r.malus_only() { -r.max_malus } else { r.max });
                 self.select_next();
             }
             KeyCode::Char('z') => {
@@ -777,7 +838,7 @@ impl App {
                 Ok(()) => self.status = "✓ saved".into(),
                 Err(e) => self.status = format!("✗ save failed: {e}"),
             },
-            KeyCode::Char('o') => open_folder(&self.queue[self.idx]),
+            KeyCode::Char('o') => open_folder_or_file(&self.queue[self.idx]),
             KeyCode::Left => self.prev_student(),
             KeyCode::Right => self.next_student(),
             KeyCode::Char('/') => self.mode = Mode::Search(TextBuf::single(""), None),
@@ -786,7 +847,7 @@ impl App {
                 self.mode = Mode::Ungradeable(TextBuf::single(&t));
             }
             KeyCode::Char('n') => self.finish(confirmed),
-            KeyCode::Char(c) if c.is_ascii_digit() || c == '.' || c == ',' => {
+            KeyCode::Char(c) if c.is_ascii_digit() || c == '.' || c == ',' || c == '-' => {
                 self.mode = Mode::EditValue(TextBuf::single(&c.to_string()));
             }
             _ => {}
@@ -805,7 +866,7 @@ impl App {
                 let result = if text.trim().is_empty() {
                     Ok(None)
                 } else {
-                    parse_score(&text, row.max, row.malus).map(Some)
+                    parse_score(&text, row).map(Some)
                 };
                 match result {
                     Ok(v) => {
@@ -982,7 +1043,7 @@ impl App {
             let value = if val_part.trim().is_empty() {
                 None
             } else {
-                Some(parse_score(val_part, row.max, row.malus).map_err(|e| {
+                Some(parse_score(val_part, row).map_err(|e| {
                     (i, format!("line {} ({}): {}", i + 1, row.name, e))
                 })?)
             };
@@ -1049,16 +1110,20 @@ fn ui(f: &mut Frame, app: &mut App) {
         .map(|r| {
             let (score, style) = match r.value {
                 None => ("–".to_string(), Style::new().fg(Color::DarkGray)),
-                Some(v) if r.malus && v > 0.0 => (format!("-{}", num(v)), Style::new().fg(Color::Red)),
-                Some(v) if !r.malus && (v - r.max).abs() < 1e-9 => {
+                Some(v) if v < 0.0 => (num(v), Style::new().fg(Color::Red)),
+                Some(v) if r.max > 0.0 && (v - r.max).abs() < 1e-9 => {
                     (num(v), Style::new().fg(Color::Green))
                 }
                 Some(v) => (num(v), Style::new()),
             };
-            let name = if r.malus { format!("− {}", r.name) } else { r.name.clone() };
-            let max = if r.malus { format!("-{}", num(r.max)) } else { num(r.max) };
-            Row::new(vec![Cell::from(name), Cell::from(score), Cell::from(max), Cell::from(r.comment.clone())])
-                .style(style)
+            let name = if r.malus_only() { format!("− {}", r.name) } else { r.name.clone() };
+            Row::new(vec![
+                Cell::from(name),
+                Cell::from(score),
+                Cell::from(r.max_label()),
+                Cell::from(r.comment.clone()),
+            ])
+            .style(style)
         })
         .collect();
     let table = Table::new(
@@ -1066,7 +1131,7 @@ fn ui(f: &mut Frame, app: &mut App) {
         [
             Constraint::Percentage(32),
             Constraint::Length(7),
-            Constraint::Length(6),
+            Constraint::Length(9),
             Constraint::Min(10),
         ],
     )
@@ -1124,10 +1189,10 @@ fn ui(f: &mut Frame, app: &mut App) {
         Mode::Normal => {}
         Mode::EditValue(buf) => {
             let r = &app.rows[app.selected];
-            let title = if r.malus {
-                format!(" {} — amount to deduct (0..{}) ", r.name, num(r.max))
+            let title = if r.malus_only() {
+                format!(" {} — deduction ({}) ", r.name, r.range())
             } else {
-                format!(" {} — score (0..{}) ", r.name, num(r.max))
+                format!(" {} — score ({}) ", r.name, r.range())
             };
             render_line_popup(f, area, title, buf);
         }
@@ -1253,14 +1318,14 @@ fn render_name_matches(f: &mut Frame, area: Rect, names: &[String], sel: Option<
 fn render_bulk(f: &mut Frame, area: Rect, rows: &[GradeRow], buf: &TextBuf, error: &Option<String>) {
     let rect = centered(area, area.width.saturating_sub(2), area.height.saturating_sub(2));
     f.render_widget(Clear, rect);
-    let block = Block::bordered().title(" Bulk edit — one row per line:  <score> # <comment>  (maluses: positive amount) ");
+    let block = Block::bordered().title(" Bulk edit — one row per line:  <score> # <comment>  (deductions are negative) ");
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     let [body, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(inner);
 
     let labels: Vec<String> = rows
         .iter()
-        .map(|r| format!("{}{} [0-{}]", if r.malus { "− " } else { "" }, r.name, num(r.max)))
+        .map(|r| format!("{}{} [{}]", if r.malus_only() { "− " } else { "" }, r.name, r.range()))
         .collect();
     let gw = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
     let h = body.height as usize;
