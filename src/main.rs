@@ -1406,15 +1406,25 @@ fn main() -> Result<()> {
     validate(&rubric)?;
 
     let root = PathBuf::from(pos[1]);
-    let file = load_grade_file(&root.join("grades.json"))?;
-    let mut students = find_students(&root)?;
-    let total = students.len();
-    if !all {
-        students.retain(|p| {
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            !file.students.get(&name).map(|g| g.completed).unwrap_or(false)
-        });
-    }
+    let grades = load_grade_file(&root.join("grades.json"))?;
+    let mut all_students = find_students(&root)?;
+
+    let total = all_students.len();
+
+    let done_students : Vec<PathBuf> = all_students.extract_if(..,|s| {
+        let name = s.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        grades.students.get(&name).map(|g| g.completed).unwrap_or(false)
+    }).collect();
+
+    let wip_students : Vec<PathBuf> = all_students.extract_if(..,|s| {
+        let name = s.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        grades.students.contains_key(&name)
+    }).collect();
+
+    all_students.shuffle(&mut rand::thread_rng());
+    // Always have dones tudents in the front, followed by work in progress students
+    let students : Vec<PathBuf> = vec![if all {done_students} else {vec![]} ,wip_students, all_students].into_iter().flatten().collect();
+
     println!(
         "{} student folder(s), {} to grade{}",
         total,
@@ -1425,9 +1435,8 @@ fn main() -> Result<()> {
         println!("Nothing to grade.");
         return Ok(());
     }
-    students.shuffle(&mut rand::thread_rng());
 
-    let mut app = App::new(rubric, students, root.clone(), file);
+    let mut app = App::new(rubric, students, root.clone(), grades);
     app.load_student();
 
     let mut terminal = ratatui::init();
